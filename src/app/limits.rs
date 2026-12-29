@@ -40,6 +40,15 @@ pub(super) const WAKE_LAG_PEER_THROTTLE_DOWNLOAD_FLOOR_PERCENT: usize = 25;
 // rather than this process's own share.
 pub(super) const PEER_THROTTLE_MEMORY_CRITICAL_PERCENT: f64 = 10.0;
 pub(super) const PEER_THROTTLE_MEMORY_RECOVER_PERCENT: f64 = 25.0;
+/// Ticks to wait after a memory-driven cut before cutting again. Shedding peers
+/// frees memory with a lag, so halving once per second races its own effect and
+/// collapses the peer set to the floor. Wake lag needs no such wait: it responds
+/// to the very next frame.
+pub(super) const PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS: u8 = 5;
+/// Memory cuts step down by a quarter rather than halving. Overshooting costs
+/// throughput that takes minutes of additive recovery to win back.
+pub(super) const PEER_THROTTLE_MEMORY_CUT_NUMERATOR: usize = 3;
+pub(super) const PEER_THROTTLE_MEMORY_CUT_DENOMINATOR: usize = 4;
 // Startup ceiling: share of total RAM peer connections may budget for, and a
 // conservative per-peer cost. Each uTP stream advertises a 256 KiB receive
 // window (networking/utp.rs STREAM_BUFFER) plus per-connection state.

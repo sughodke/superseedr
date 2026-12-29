@@ -33,8 +33,49 @@ fn memory_pressure_reduces_peer_limit_without_a_wake_lag_sample() {
         .expect("low memory headroom should reduce the peer limit on its own");
 
     assert_eq!(change.previous_peer_limit, 400);
-    assert_eq!(change.current_peer_limit, 200);
-    assert_eq!(change.action, "halve_memory_pressure");
+    // Memory steps down by a quarter, not by half: overshooting costs throughput
+    // that takes minutes of additive recovery to win back.
+    assert_eq!(change.current_peer_limit, 300);
+    assert_eq!(change.action, "reduce_memory_pressure");
+}
+
+/// Shedding peers frees memory only once they go away. Cutting again on the next
+/// tick measures the pre-cut world and over-corrects, which collapsed the peer set
+/// to the floor in seconds and showed up as a sawtooth in RSS.
+#[test]
+fn memory_cut_waits_for_its_effect_before_cutting_again() {
+    let mut throttle = WakeLagPeerThrottle::default();
+    let base = 400;
+    let floor = super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS;
+
+    let first = throttle
+        .update(
+            None,
+            None,
+            Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
+            base,
+            floor,
+            base,
+        )
+        .expect("first tick under pressure should cut");
+    assert_eq!(first.current_peer_limit, 300);
+
+    // Still critical, but the previous cut has not had time to land.
+    for tick in 0..(super::PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS - 1) {
+        let change = throttle.update(
+            None,
+            None,
+            Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
+            base,
+            floor,
+            300,
+        );
+        assert!(
+            change.is_none(),
+            "cut again during cooldown at tick {tick}: {change:?}"
+        );
+        assert_eq!(throttle.effective_peer_limit(base, floor), 300);
+    }
 }
 
 /// Degrading beats dying: sustained pressure keeps cutting back to the floor
@@ -45,7 +86,8 @@ fn sustained_memory_pressure_reduces_peer_limit_to_the_floor() {
     let base_peer_limit: usize = 400;
     let floor = super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS;
 
-    for _ in 0..10 {
+    // Cooldown-paced quarter steps, so reaching the floor takes many ticks.
+    for _ in 0..200 {
         throttle.update(
             None,
             None,
@@ -101,10 +143,10 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
         )
         .expect("low memory headroom should reduce the peer limit");
     let reduced = throttle.effective_peer_limit(base_peer_limit, floor);
-    assert_eq!(reduced, 200);
+    assert_eq!(reduced, 300);
 
     // Calm UI, memory still critical: must not climb back.
-    for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_GOOD_TICKS + 2) {
+    for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_GOOD_TICKS as usize + 12) {
         throttle.update(
             Some(0.0),
             Some(0.0),
@@ -122,7 +164,10 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
 
     // Headroom returns: recovery resumes.
     let mut recovered = None;
-    for _ in 0..super::WAKE_LAG_PEER_THROTTLE_GOOD_TICKS {
+    for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_GOOD_TICKS as usize
+        + super::PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS as usize
+        + 4)
+    {
         recovered = throttle
             .update(
                 Some(0.0),
