@@ -399,7 +399,11 @@ fn count_peers_by_transport<'a>(peers: impl Iterator<Item = &'a PeerState>) -> T
     let mut counts = TransportPeerCounts::default();
 
     for peer in peers {
-        let has_moved_payload = peer.total_bytes_downloaded > 0 || peer.total_bytes_uploaded > 0;
+        // Whether a peer is benefiting us *now*. Lifetime byte totals answer a
+        // different question: a peer that sent one block an hour ago and has been
+        // idle since would count forever, which made the figure useless both as a
+        // diagnostic and as a ranking signal.
+        let has_moved_payload = peer.download_speed_bps > 0 || peer.upload_speed_bps > 0;
         match peer.transport_kind {
             PeerTransportKind::Tcp => {
                 counts.tcp_peer_count += 1;
@@ -4962,6 +4966,47 @@ fn test_network_activation(port: u16) -> NetworkActivationHandle {
 
 #[cfg(test)]
 mod tests {
+    /// `beneficial_*_peer_count` answers "is this peer benefiting us now".
+    /// Lifetime byte totals answered a different question and never decayed, so a
+    /// peer idle for an hour still counted.
+    #[test]
+    fn beneficial_counts_follow_current_rate_not_lifetime_totals() {
+        use crate::networking::PeerTransportKind;
+        use crate::torrent_manager::state::PeerState;
+
+        let mk = |id: &str, kind, dl: u64, ul: u64, lifetime: u64| {
+            let (tx, _) = mpsc::channel(1);
+            let mut p = PeerState::new(id.into(), tx, Instant::now());
+            p.transport_kind = kind;
+            p.download_speed_bps = dl;
+            p.upload_speed_bps = ul;
+            p.total_bytes_downloaded = lifetime;
+            p
+        };
+
+        let peers = [
+            // Huge lifetime total, nothing flowing now: not beneficial.
+            mk("a", PeerTransportKind::Tcp, 0, 0, 10_000_000),
+            // Nothing in its lifetime yet, but sending now: beneficial.
+            mk("b", PeerTransportKind::Tcp, 50_000, 0, 0),
+            mk("c", PeerTransportKind::Utp, 0, 0, 999_999),
+            mk("d", PeerTransportKind::Utp, 0, 25_000, 0),
+        ];
+
+        let counts = super::count_peers_by_transport(peers.iter());
+
+        assert_eq!(counts.tcp_peer_count, 2);
+        assert_eq!(counts.utp_peer_count, 2);
+        assert_eq!(
+            counts.beneficial_tcp_peer_count, 1,
+            "only the live TCP peer"
+        );
+        assert_eq!(
+            counts.beneficial_utp_peer_count, 1,
+            "only the live uTP peer"
+        );
+    }
+
     #[test]
     fn compact_peer_action_preserves_labels_counts_and_payload_independence() {
         use crate::torrent_manager::state::PeerState;
@@ -5483,13 +5528,17 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         let now = Instant::now();
 
+        // "Beneficial" tracks the current rate, so a mover has to be moving now.
         let mut useful_tcp = PeerState::new("127.0.0.1:6881".to_string(), tx.clone(), now);
         useful_tcp.total_bytes_downloaded = 16;
+        useful_tcp.download_speed_bps = 128;
 
         let mut useful_utp = PeerState::new("127.0.0.1:6882".to_string(), tx.clone(), now);
         useful_utp.transport_kind = PeerTransportKind::Utp;
         useful_utp.total_bytes_uploaded = 16;
+        useful_utp.upload_speed_bps = 128;
 
+        // Idle: no lifetime payload and nothing flowing.
         let mut idle_utp = PeerState::new("127.0.0.1:6883".to_string(), tx, now);
         idle_utp.transport_kind = PeerTransportKind::Utp;
 

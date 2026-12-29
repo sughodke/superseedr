@@ -53,6 +53,20 @@ const SMOOTHING_PERIOD_MS: f64 = 5000.0;
 const PEER_UPLOAD_IN_FLIGHT_LIMIT: usize = 16;
 const MAX_BLOCK_SIZE: u32 = 131_072;
 const UPLOAD_SLOTS_DEFAULT: usize = 4;
+/// Floor for the u_p denominator, in bits/sec, so a peer we have not yet paid
+/// does not produce an infinite ratio. 1 KiB/s.
+const RECIPROCATION_FLOOR_BPS: f64 = 8_192.0;
+
+/// Download earned per unit of upload spent on a peer (BitTyrant's d_p/u_p).
+///
+/// Both terms are the per-peer EMA rates, so this reflects what a peer is worth
+/// now rather than what it was once worth. A peer sending to us while we pay it
+/// little ranks highest; a peer we feed that returns nothing ranks at zero.
+fn peer_value_density(peer: &PeerState) -> f64 {
+    let earned = peer.download_speed_bps as f64;
+    let spent = (peer.upload_speed_bps as f64).max(RECIPROCATION_FLOOR_BPS);
+    earned / spent
+}
 const DEFAULT_ANNOUNCE_INTERVAL_SECS: u64 = 60;
 pub const MAX_PIPELINE_DEPTH: usize = 512;
 const KNOWN_SEEDER_TTL: Duration = Duration::from_secs(60 * 60);
@@ -1087,17 +1101,34 @@ impl TorrentState {
                         .filter(|p| p.peer_is_interested_in_us)
                         .collect();
 
+                    // Rank by current rate, not lifetime bytes. Ranking on cumulative
+                    // totals lets a peer that paid once and went idle hold a slot
+                    // forever, which is the opposite of what reciprocation should buy.
                     if self.torrent_status == TorrentStatus::Done {
                         interested_peers.sort_by(|a, b| {
-                            b.bytes_uploaded_to_peer.cmp(&a.bytes_uploaded_to_peer)
+                            b.upload_speed_bps
+                                .cmp(&a.upload_speed_bps)
+                                .then_with(|| a.ip_port.cmp(&b.ip_port))
                         });
                     } else {
+                        // Leeching: rank by value density d_p/u_p, the download earned
+                        // per unit of upload spent, after BitTyrant's value-density
+                        // heuristic for the knapsack problem.
                         interested_peers.sort_by(|a, b| {
-                            b.bytes_downloaded_from_peer
-                                .cmp(&a.bytes_downloaded_from_peer)
+                            peer_value_density(b)
+                                .partial_cmp(&peer_value_density(a))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.ip_port.cmp(&b.ip_port))
                         });
                     }
 
+                    // Active set size is deliberately left at UPLOAD_SLOTS_DEFAULT.
+                    // BitTyrant sizes it from measured upload capacity, which this
+                    // client does not estimate, and `check_invariants` enforces a hard
+                    // ceiling of UPLOAD_SLOTS_DEFAULT + 1 unchoked peers. Growing the
+                    // set by a peer count rather than a bandwidth budget would spread
+                    // capacity thinly, which the paper warns costs throughput via TCP
+                    // effects. See the branch notes for what capacity estimation needs.
                     unchoke_candidates = interested_peers
                         .iter()
                         .take(UPLOAD_SLOTS_DEFAULT)
@@ -4717,6 +4748,164 @@ mod tests {
         assert_eq!(state.peers["peer_A"].peer_choking, ChokeStatus::Choke);
 
         // (Strict clients cancel immediately; lenient ones wait. Verify YOUR logic here.)
+    }
+
+    /// Helper: an interested peer with explicit EMA rates, in bits/sec.
+    fn add_rated_peer(state: &mut TorrentState, id: &str, dl_bps: u64, ul_bps: u64) {
+        add_peer(state, id);
+        let p = state.peers.get_mut(id).unwrap();
+        p.peer_is_interested_in_us = true;
+        p.download_speed_bps = dl_bps;
+        p.upload_speed_bps = ul_bps;
+    }
+
+    fn unchoked_ids(state: &TorrentState) -> Vec<String> {
+        let mut ids: Vec<String> = state
+            .peers
+            .values()
+            .filter(|p| p.am_choking == ChokeStatus::Unchoke)
+            .map(|p| p.ip_port.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The regression this branch exists for: ranking on lifetime bytes let a peer
+    /// that paid once and went idle keep its slot indefinitely, while we kept
+    /// paying it.
+    #[test]
+    fn idle_peer_with_large_lifetime_total_loses_its_slot() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+
+        // Huge lifetime credit, nothing flowing now, and we are still paying it.
+        add_rated_peer(&mut state, "zz_idle_veteran", 0, 500_000);
+        state
+            .peers
+            .get_mut("zz_idle_veteran")
+            .unwrap()
+            .bytes_downloaded_from_peer = 10_000_000;
+
+        // Modest but live reciprocators.
+        for i in 0..4 {
+            add_rated_peer(&mut state, &format!("aa_active_{i}"), 50_000, 10_000);
+        }
+
+        let _ = state.update(Action::RecalculateChokes { random_seed: 7 });
+
+        let unchoked = unchoked_ids(&state);
+        assert!(
+            !unchoked.contains(&"zz_idle_veteran".to_string()),
+            "idle peer kept its slot on lifetime credit: {unchoked:?}"
+        );
+        assert_eq!(
+            unchoked.len(),
+            4,
+            "expected the four live peers: {unchoked:?}"
+        );
+    }
+
+    /// Value density is d_p/u_p, so a peer returning less in absolute terms but
+    /// costing far less outranks an expensive one.
+    #[test]
+    fn value_density_prefers_cheap_reciprocators_over_expensive_ones() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+
+        // density 10.0 -- cheap
+        add_rated_peer(&mut state, "cheap", 100_000, 10_000);
+        // density 1.0 -- expensive, despite returning twice as much
+        add_rated_peer(&mut state, "expensive", 200_000, 200_000);
+
+        let mut ranked: Vec<&PeerState> = state.peers.values().collect();
+        ranked.sort_by(|a, b| {
+            peer_value_density(b)
+                .partial_cmp(&peer_value_density(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        assert_eq!(ranked[0].ip_port, "cheap");
+        assert!(peer_value_density(ranked[0]) > peer_value_density(ranked[1]));
+    }
+
+    /// Ranking changed, but the hard ceiling on unchoked peers did not. A wider
+    /// active set needs a measured upload budget, not a peer count.
+    #[test]
+    fn unchoked_set_never_exceeds_the_hard_slot_ceiling() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+
+        for i in 0..24 {
+            add_rated_peer(
+                &mut state,
+                &format!("peer_{i:02}"),
+                50_000 + i as u64,
+                10_000,
+            );
+        }
+
+        let _ = state.update(Action::RecalculateChokes { random_seed: 1 });
+
+        assert_eq!(unchoked_ids(&state).len(), UPLOAD_SLOTS_DEFAULT);
+    }
+
+    /// The ordering property that matters: nobody outside the active set has a
+    /// higher value density than somebody inside it.
+    #[test]
+    fn no_choked_peer_outranks_an_unchoked_one() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+
+        let rates = [
+            (90_000u64, 10_000u64),
+            (10_000, 90_000),
+            (50_000, 50_000),
+            (80_000, 20_000),
+            (5_000, 5_000),
+            (70_000, 10_000),
+            (0, 40_000),
+        ];
+        for (i, (dl, ul)) in rates.iter().enumerate() {
+            add_rated_peer(&mut state, &format!("peer_{i:02}"), *dl, *ul);
+        }
+
+        // Suppress optimistic unchoke, which intentionally ignores ranking.
+        state.optimistic_unchoke_timer = None;
+        let _ = state.update(Action::RecalculateChokes { random_seed: 3 });
+
+        let worst_unchoked = state
+            .peers
+            .values()
+            .filter(|p| p.am_choking == ChokeStatus::Unchoke)
+            .map(peer_value_density)
+            .fold(f64::INFINITY, f64::min);
+        let best_choked = state
+            .peers
+            .values()
+            .filter(|p| p.am_choking == ChokeStatus::Choke)
+            .map(peer_value_density)
+            .fold(0.0f64, f64::max);
+
+        assert!(
+            worst_unchoked >= best_choked,
+            "a choked peer outranked an unchoked one: {best_choked} > {worst_unchoked}"
+        );
+    }
+
+    /// A peer sending to us for free is the best possible trade, so the floor on
+    /// u_p must not collapse its ranking.
+    #[test]
+    fn unpaid_peer_that_sends_ranks_above_a_paid_one() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+
+        add_rated_peer(&mut state, "free_gift", 80_000, 0);
+        add_rated_peer(&mut state, "paid", 80_000, 80_000);
+
+        let free = peer_value_density(&state.peers["free_gift"]);
+        let paid = peer_value_density(&state.peers["paid"]);
+        assert!(free > paid, "free={free} paid={paid}");
+        assert!(free.is_finite(), "floor must keep the ratio finite");
     }
 
     #[test]
@@ -11263,6 +11452,10 @@ mod prop_tests {
                 peer.am_choking = super::ChokeStatus::Choke;
 
                 peer.bytes_downloaded_from_peer = speed;
+                // The choke algorithm ranks on current rate, so a strategy named
+                // `speeds` has to set one. Previously these values only landed in a
+                // lifetime byte counter.
+                peer.download_speed_bps = speed;
 
                 state.peers.insert(id, peer);
             }
@@ -12031,27 +12224,26 @@ mod prop_tests {
 
         #[test]
         fn test_tit_for_tat_fairness(mut state  in tit_for_tat_strategy()) {
-            let mut peers: Vec<_> = state.peers.values().collect();
-
-            // Sort Descending by speed
-            peers.sort_by_key(|peer| std::cmp::Reverse(peer.bytes_downloaded_from_peer));
-
-            let top_peers: Vec<String> = peers.iter()
-                .take(UPLOAD_SLOTS_DEFAULT)
-                .map(|p| p.ip_port.clone())
-                .collect();
-
             // Run Algorithm
             let _ = state.update(Action::RecalculateChokes {
                 random_seed: 12345
             });
 
-            // Assert Fairness
-            for winner_id in top_peers {
-                let peer = state.peers.get(&winner_id).unwrap();
-                prop_assert_eq!(peer.am_choking.clone(), super::ChokeStatus::Unchoke,
-                    "Fast peer {} was unfairly choked!", winner_id);
-            }
+            // Fairness as an ordering property: no peer left choked may have a
+            // higher value density than any peer we unchoked. Stated this way the
+            // invariant does not depend on how ties are broken, and it holds for
+            // whatever ranking the algorithm uses.
+            let worst_unchoked = state.peers.values()
+                .filter(|p| p.am_choking == super::ChokeStatus::Unchoke)
+                .map(super::peer_value_density)
+                .fold(f64::INFINITY, f64::min);
+            let best_choked = state.peers.values()
+                .filter(|p| p.am_choking == super::ChokeStatus::Choke)
+                .map(super::peer_value_density)
+                .fold(0.0f64, f64::max);
+
+            prop_assert!(worst_unchoked >= best_choked,
+                "A choked peer ({}) outranked an unchoked one ({})!", best_choked, worst_unchoked);
         }
 
         #[test]
