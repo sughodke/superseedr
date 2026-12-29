@@ -59,10 +59,14 @@ pub(super) const PEER_THROTTLE_CUT_COOLDOWN_TICKS: u8 = 5;
 pub(super) const PEER_THROTTLE_MEMORY_CUT_NUMERATOR: usize = 3;
 pub(super) const PEER_THROTTLE_MEMORY_CUT_DENOMINATOR: usize = 4;
 // Startup ceiling: share of total RAM peer connections may budget for, and a
-// conservative per-peer cost. Each uTP stream advertises a 256 KiB receive
-// window (networking/utp.rs STREAM_BUFFER) plus per-connection state.
+// per-peer cost. Measured on a live host rather than guessed: 2.76 GB of
+// anonymous RSS across ~177 pieces in flight, with the kernel's dirty-page
+// queue near empty, showed the dominant per-peer cost was piece assembly, not
+// the 256 KiB uTP receive window. That is now bounded separately by
+// BlockManager's assembly budget, so what remains here is connection state and
+// socket buffers.
 pub(super) const PEER_MEMORY_BUDGET_PERCENT: u64 = 20;
-pub(super) const ESTIMATED_BYTES_PER_PEER: u64 = 320 * 1024;
+pub(super) const ESTIMATED_BYTES_PER_PEER: u64 = 384 * 1024;
 pub(super) const NORMAL_IDLE_FRAME_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const NORMAL_ANIMATION_RECENT_BLOCK_ROWS: usize = 64;
 pub(super) const NORMAL_ANIMATION_RECENT_PEER_EVENTS: usize = 120;

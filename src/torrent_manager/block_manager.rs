@@ -10,6 +10,20 @@ pub const BLOCK_SIZE: u32 = 16_384;
 #[allow(dead_code)]
 pub const V2_HASH_LEN: usize = 32;
 
+/// Default ceiling on bytes held in partially assembled pieces.
+///
+/// Sized from the piece length because the cost of one more piece in flight is
+/// one piece buffer. Large-piece torrents are the dangerous case: a 208 GB
+/// torrent with 16 MiB pieces held 177 pieces at once on a 3.8 GB host, roughly
+/// 2.8 GB resident, while the kernel's own write queue sat near empty. Multiple
+/// peers may work the same piece, so a modest piece ceiling does not cap peer
+/// concurrency in the same proportion.
+pub fn default_assembly_budget(piece_length: u32) -> u64 {
+    const FLOOR: u64 = 64 * 1024 * 1024;
+    const CEILING: u64 = 256 * 1024 * 1024;
+    ((piece_length as u64).saturating_mul(16)).clamp(FLOOR, CEILING)
+}
+
 #[derive(Debug, Clone)]
 pub struct LegacyAssembler {
     pub buffer: Vec<u8>,
@@ -79,12 +93,40 @@ pub struct BlockManager {
     pub piece_length: u32,
     pub total_length: u64,
     pub total_blocks: u32,
+
+    // --- ASSEMBLY ADMISSION ---
+    /// Ceiling on bytes held in partially assembled pieces. A piece buffer is
+    /// allocated whole on its first block and held until the piece verifies, so
+    /// without a ceiling the resident set is (pieces in flight) x (piece length)
+    /// and grows with peer count. Zero means unlimited.
+    pub max_assembly_bytes: u64,
+    /// Running total of bytes held in `legacy_buffers`.
+    pub assembly_bytes: u64,
 }
 
 #[allow(dead_code)]
 impl BlockManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drop a piece's assembly buffer and release its budget.
+    pub fn release_assembly(&mut self, piece_index: u32) {
+        if let Some(assembler) = self.legacy_buffers.remove(&piece_index) {
+            self.assembly_bytes = self
+                .assembly_bytes
+                .saturating_sub(assembler.buffer.len() as u64);
+        }
+    }
+
+    /// Drop every assembly buffer and reset the budget.
+    pub fn clear_assembly(&mut self) {
+        self.legacy_buffers.clear();
+        self.assembly_bytes = 0;
+    }
+
+    pub fn set_assembly_budget(&mut self, bytes: u64) {
+        self.max_assembly_bytes = bytes;
     }
 
     pub fn set_geometry(
@@ -100,6 +142,9 @@ impl BlockManager {
     ) {
         self.piece_length = piece_length;
         self.total_length = total_length;
+        if self.max_assembly_bytes == 0 {
+            self.max_assembly_bytes = default_assembly_budget(piece_length);
+        }
         self.piece_hashes_v1 = v1_hashes;
         self.piece_lengths = piece_overrides;
 
@@ -342,15 +387,29 @@ impl BlockManager {
         let piece_len = self.calculate_piece_size(addr.piece_index);
         let num_blocks = self.blocks_in_piece(piece_len);
 
+        // Admission control. Starting another piece costs a whole piece buffer up
+        // front, so refuse when the budget is spent. Pieces already under way are
+        // always allowed to finish: completing them is what frees the memory.
+        if !self.legacy_buffers.contains_key(&addr.piece_index)
+            && self.max_assembly_bytes > 0
+            && self.assembly_bytes.saturating_add(piece_len as u64) > self.max_assembly_bytes
+        {
+            return None;
+        }
+
         // Get or create the assembler.
+        let assembly_bytes = &mut self.assembly_bytes;
         let assembler = self
             .legacy_buffers
             .entry(addr.piece_index)
-            .or_insert_with(|| LegacyAssembler {
-                buffer: vec![0u8; piece_len as usize],
-                received_blocks: 0,
-                total_blocks: num_blocks as usize,
-                mask: vec![false; num_blocks as usize],
+            .or_insert_with(|| {
+                *assembly_bytes = assembly_bytes.saturating_add(piece_len as u64);
+                LegacyAssembler {
+                    buffer: vec![0u8; piece_len as usize],
+                    received_blocks: 0,
+                    total_blocks: num_blocks as usize,
+                    mask: vec![false; num_blocks as usize],
+                }
             });
 
         // If it was already complete, do nothing. This prevents re-verification.
@@ -452,7 +511,7 @@ impl BlockManager {
             }
             self.pending_blocks.remove(&global_idx);
         }
-        self.legacy_buffers.remove(&piece_index);
+        self.release_assembly(piece_index);
     }
 
     pub fn revert_v1_piece_completion(&mut self, piece_index: u32) {
@@ -463,11 +522,11 @@ impl BlockManager {
             }
         }
         // Ensure buffer is gone so we can re-download/re-verify if needed
-        self.legacy_buffers.remove(&piece_index);
+        self.release_assembly(piece_index);
     }
 
     pub fn reset_v1_buffer(&mut self, piece_index: u32) {
-        self.legacy_buffers.remove(&piece_index);
+        self.release_assembly(piece_index);
     }
 }
 
@@ -1075,5 +1134,110 @@ mod selection_tests {
 
         let has_block_0 = picks_endgame.iter().any(|b| b.block_index == 0);
         assert!(has_block_0, "Endgame should pick pending blocks");
+    }
+}
+
+#[cfg(test)]
+mod assembly_budget_tests {
+    use super::*;
+
+    fn addr(piece: u32, block: u32, piece_len: u32) -> BlockAddress {
+        BlockAddress {
+            piece_index: piece,
+            block_index: block,
+            byte_offset: block * 16_384,
+            global_offset: piece as u64 * piece_len as u64 + (block as u64 * 16_384),
+            length: 16_384,
+        }
+    }
+
+    fn manager_with(piece_len: u32, budget: u64, pieces: u32) -> BlockManager {
+        let mut bm = BlockManager::new();
+        bm.set_assembly_budget(budget);
+        bm.set_geometry(
+            piece_len,
+            piece_len as u64 * pieces as u64,
+            vec![[0u8; 20]; pieces as usize],
+            Vec::new(),
+            HashMap::new(),
+            false,
+        );
+        bm
+    }
+
+    /// A 208 GB torrent with 16 MiB pieces held 177 pieces at once, ~2.8 GB
+    /// resident, because a whole piece buffer is allocated on a piece's first
+    /// block and held until it verifies. Starting pieces must be admission
+    /// controlled.
+    #[test]
+    fn assembly_budget_caps_pieces_in_flight() {
+        let piece_len = 16 * 1024 * 1024;
+        let budget = 4 * piece_len as u64; // room for exactly four pieces
+        let mut bm = manager_with(piece_len, budget, 64);
+        let block = vec![0u8; 16_384];
+
+        for piece in 0..4 {
+            bm.handle_v1_block_buffering(addr(piece, 0, piece_len), &block);
+        }
+        assert_eq!(bm.legacy_buffers.len(), 4);
+        assert_eq!(bm.assembly_bytes, budget);
+
+        // A fifth piece would exceed the budget and must be refused.
+        let result = bm.handle_v1_block_buffering(addr(4, 0, piece_len), &block);
+        assert!(result.is_none());
+        assert_eq!(bm.legacy_buffers.len(), 4, "a fifth piece was admitted");
+        assert_eq!(bm.assembly_bytes, budget);
+    }
+
+    /// Pieces already under way must keep taking blocks: finishing them is what
+    /// frees the memory.
+    #[test]
+    fn pieces_already_started_are_never_refused() {
+        let piece_len = 16 * 1024 * 1024;
+        let mut bm = manager_with(piece_len, piece_len as u64, 64);
+        let block = vec![0u8; 16_384];
+
+        bm.handle_v1_block_buffering(addr(0, 0, piece_len), &block);
+        assert_eq!(bm.legacy_buffers.len(), 1);
+
+        // Budget is fully spent, but this piece is in flight.
+        for b in 1..5 {
+            bm.handle_v1_block_buffering(addr(0, b, piece_len), &block);
+        }
+        assert_eq!(bm.legacy_buffers[&0].received_blocks, 5);
+    }
+
+    /// Releasing a piece returns its budget, so the cap is a ceiling rather than
+    /// a lifetime quota.
+    #[test]
+    fn releasing_a_piece_returns_its_budget() {
+        let piece_len = 16 * 1024 * 1024;
+        let mut bm = manager_with(piece_len, 2 * piece_len as u64, 64);
+        let block = vec![0u8; 16_384];
+
+        bm.handle_v1_block_buffering(addr(0, 0, piece_len), &block);
+        bm.handle_v1_block_buffering(addr(1, 0, piece_len), &block);
+        assert!(bm
+            .handle_v1_block_buffering(addr(2, 0, piece_len), &block)
+            .is_none());
+
+        bm.release_assembly(0);
+        assert_eq!(bm.assembly_bytes, piece_len as u64);
+
+        bm.handle_v1_block_buffering(addr(2, 0, piece_len), &block);
+        assert!(
+            bm.legacy_buffers.contains_key(&2),
+            "budget was not returned"
+        );
+    }
+
+    /// Large pieces are the dangerous case, so the default scales with them and
+    /// is bounded at both ends.
+    #[test]
+    fn default_budget_is_bounded_for_any_piece_size() {
+        assert_eq!(default_assembly_budget(16 * 1024), 64 * 1024 * 1024);
+        assert_eq!(default_assembly_budget(16 * 1024 * 1024), 256 * 1024 * 1024);
+        let mid = default_assembly_budget(8 * 1024 * 1024);
+        assert!((64 * 1024 * 1024..=256 * 1024 * 1024).contains(&mid));
     }
 }

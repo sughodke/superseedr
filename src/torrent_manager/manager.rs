@@ -272,7 +272,13 @@ fn shutdown_tracker_urls(
         .collect()
 }
 
-const BASE_BACKOFF_MS: u64 = 1000;
+// Retry backoff for disk IO. These have to fit inside the 5s timeout that wraps
+// the retry loop, or the attempt budget is unreachable: at 1000ms base the first
+// two sleeps alone are 2s and 4s, so MAX_PIECE_WRITE_ATTEMPTS of 12 could never
+// be spent and a piece was abandoned after two tries, freeing its buffer but
+// forcing a re-download. Capped growth keeps the whole budget inside the window.
+const BASE_BACKOFF_MS: u64 = 25;
+const MAX_IO_BACKOFF_MS: u64 = 250;
 const JITTER_MS: u64 = 100;
 const PEER_TRANSPORT_ENV: &str = "SUPERSEEDR_PEER_TRANSPORT";
 const UTP_CONNECT_LOG_ENV: &str = "SUPERSEEDR_LOG_UTP_CONNECT";
@@ -2695,7 +2701,9 @@ impl TorrentManager {
                 )));
             }
 
-            let backoff = BASE_BACKOFF_MS.saturating_mul(2u64.pow(attempt));
+            let backoff = BASE_BACKOFF_MS
+                .saturating_mul(2u64.pow(attempt.min(16)))
+                .min(MAX_IO_BACKOFF_MS);
             let jitter = rand::rng().random_range(0..=JITTER_MS);
             let duration = Duration::from_millis(backoff + jitter);
             event!(
@@ -2794,7 +2802,9 @@ impl TorrentManager {
                 )));
             }
 
-            let backoff = BASE_BACKOFF_MS.saturating_mul(2u64.pow(attempt));
+            let backoff = BASE_BACKOFF_MS
+                .saturating_mul(2u64.pow(attempt.min(16)))
+                .min(MAX_IO_BACKOFF_MS);
             let jitter = rand::rng().random_range(0..=JITTER_MS);
             let duration = Duration::from_millis(backoff + jitter);
 

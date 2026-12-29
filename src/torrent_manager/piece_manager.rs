@@ -341,7 +341,7 @@ impl PieceManager {
     }
 
     pub fn clear_assembly_buffers(&mut self) {
-        self.block_manager.legacy_buffers.clear();
+        self.block_manager.clear_assembly();
     }
 
     pub fn requestable_block_addresses_for_piece(&self, piece_index: u32) -> Vec<BlockAddress> {
