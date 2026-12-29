@@ -57,6 +57,17 @@ const UPLOAD_SLOTS_DEFAULT: usize = 4;
 /// does not produce an infinite ratio. 1 KiB/s.
 const RECIPROCATION_FLOOR_BPS: f64 = 8_192.0;
 
+impl TorrentState {
+    /// Unchoke slots this torrent may use.
+    pub fn upload_slots(&self) -> usize {
+        if self.upload_slots == 0 {
+            UPLOAD_SLOTS_DEFAULT
+        } else {
+            self.upload_slots
+        }
+    }
+}
+
 /// Download earned per unit of upload spent on a peer (BitTyrant's d_p/u_p).
 ///
 /// Both terms are the per-peer EMA rates, so this reflects what a peer is worth
@@ -438,6 +449,9 @@ pub struct TorrentState {
     pub multi_file_info: Option<MultiFileInfo>,
     pub file_priorities: HashMap<usize, FilePriority>,
     pub data_available: bool,
+    /// Configured upload slots. Zero means fall back to UPLOAD_SLOTS_DEFAULT,
+    /// so a default-constructed state behaves as before.
+    pub upload_slots: usize,
     pub pending_disconnects: Vec<String>,
     pub pending_failures: Vec<String>,
     pub accepting_new_peers: bool,
@@ -490,6 +504,7 @@ impl Default for TorrentState {
             multi_file_info: None,
             file_priorities: HashMap::new(),
             data_available: true,
+            upload_slots: 0,
             pending_disconnects: Vec::new(),
             pending_failures: Vec::new(),
             accepting_new_peers: true,
@@ -1095,6 +1110,7 @@ impl TorrentState {
                 let mut unchoke_candidates = HashSet::new();
 
                 if self.data_available {
+                    let slots = self.upload_slots();
                     let mut interested_peers: Vec<&mut PeerState> = self
                         .peers
                         .values_mut()
@@ -1131,7 +1147,7 @@ impl TorrentState {
                     // effects. See the branch notes for what capacity estimation needs.
                     unchoke_candidates = interested_peers
                         .iter()
-                        .take(UPLOAD_SLOTS_DEFAULT)
+                        .take(slots)
                         .map(|p| p.ip_port.clone())
                         .collect();
 
@@ -4826,6 +4842,47 @@ mod tests {
 
         assert_eq!(ranked[0].ip_port, "cheap");
         assert!(peer_value_density(ranked[0]) > peer_value_density(ranked[1]));
+    }
+
+    /// settings.upload_slots was written, displayed, carried through shared
+    /// config, and ignored: the choke algorithm used a module constant. Same
+    /// class of inert-setting bug as max_connected_peers in #402.
+    #[test]
+    fn configured_upload_slots_are_honoured() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+        state.upload_slots = 7;
+
+        for i in 0..20 {
+            add_rated_peer(
+                &mut state,
+                &format!("peer_{i:02}"),
+                50_000 + i as u64,
+                10_000,
+            );
+        }
+
+        state.optimistic_unchoke_timer = None;
+        let _ = state.update(Action::RecalculateChokes { random_seed: 1 });
+
+        assert_eq!(unchoked_ids(&state).len(), 7);
+    }
+
+    /// Zero means "unset", so a default-constructed state keeps the old behaviour.
+    #[test]
+    fn unset_upload_slots_fall_back_to_the_default() {
+        let mut state = create_empty_state();
+        state.data_available = true;
+        assert_eq!(state.upload_slots, 0);
+        assert_eq!(state.upload_slots(), UPLOAD_SLOTS_DEFAULT);
+
+        for i in 0..20 {
+            add_rated_peer(&mut state, &format!("peer_{i:02}"), 50_000, 10_000);
+        }
+        state.optimistic_unchoke_timer = None;
+        let _ = state.update(Action::RecalculateChokes { random_seed: 1 });
+
+        assert_eq!(unchoked_ids(&state).len(), UPLOAD_SLOTS_DEFAULT);
     }
 
     /// Ranking changed, but the hard ceiling on unchoked peers did not. A wider
@@ -10576,13 +10633,15 @@ fn check_invariants(state: &TorrentState) {
         .filter(|p| p.am_choking == crate::torrent_manager::state::ChokeStatus::Unchoke)
         .count();
 
-    const MAX_SLOTS: usize = crate::torrent_manager::state::UPLOAD_SLOTS_DEFAULT + 1;
+    // The ceiling is the configured slot count plus the optimistic unchoke, not
+    // a constant: honouring settings.upload_slots moves this with it.
+    let max_slots = state.upload_slots() + 1;
 
     assert!(
-        unchoked_count <= MAX_SLOTS,
+        unchoked_count <= max_slots,
         "RESOURCE LEAK: We unchoked {} peers, exceeding the hard limit of {}!",
         unchoked_count,
-        MAX_SLOTS
+        max_slots
     );
 }
 

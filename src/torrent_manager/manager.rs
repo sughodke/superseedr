@@ -277,6 +277,9 @@ fn shutdown_tracker_urls(
 // two sleeps alone are 2s and 4s, so MAX_PIECE_WRITE_ATTEMPTS of 12 could never
 // be spent and a piece was abandoned after two tries, freeing its buffer but
 // forcing a re-download. Capped growth keeps the whole budget inside the window.
+/// Commands we may drop to one peer before concluding its protocol view has
+/// diverged from ours and shedding it.
+const PEER_COMMAND_DROP_LIMIT: u32 = 4;
 const BASE_BACKOFF_MS: u64 = 25;
 const MAX_IO_BACKOFF_MS: u64 = 250;
 const JITTER_MS: u64 = 100;
@@ -755,6 +758,12 @@ pub struct TorrentManager {
     peer_network_scopes: HashMap<String, NetworkScopeId>,
     web_seed_network_scopes: HashMap<String, NetworkScopeId>,
     peer_channel_full_drop_count: u64,
+    /// Commands dropped per peer because its inbox was full, since its last
+    /// successful send.
+    peer_command_drops: HashMap<String, u32>,
+    /// Peers whose protocol view we can no longer trust, to be shed once the
+    /// current effect batch finishes.
+    peers_to_shed: Vec<String>,
 }
 
 impl TorrentManager {
@@ -1233,6 +1242,7 @@ impl TorrentManager {
             torrent_validation_status,
             container_name,
         );
+        state.upload_slots = settings.upload_slots;
         let initial_policy_effects = state.update(Action::PeerPolicyUpdated {
             policy: peer_policy,
         });
@@ -1285,6 +1295,8 @@ impl TorrentManager {
             peer_network_scopes: HashMap::new(),
             web_seed_network_scopes: HashMap::new(),
             peer_channel_full_drop_count: 0,
+            peer_command_drops: HashMap::new(),
+            peers_to_shed: Vec::new(),
         };
         manager.apply_latest_network_activation();
         manager
@@ -1437,10 +1449,33 @@ impl TorrentManager {
         for effect in effects {
             self.handle_effect(effect);
         }
+        self.shed_desynchronised_peers();
         self.sync_dht_lookup_task();
         self.sync_dht_demand();
         #[cfg(feature = "webtorrent")]
         self.rtc_reconcile();
+    }
+
+    /// Disconnect peers whose inbox stayed full long enough that we dropped
+    /// commands to them. Draining here keeps the disconnect out of the effect
+    /// loop that produced it.
+    fn shed_desynchronised_peers(&mut self) {
+        if self.peers_to_shed.is_empty() {
+            return;
+        }
+        for peer_id in std::mem::take(&mut self.peers_to_shed) {
+            let dropped = self.peer_command_drops.remove(&peer_id).unwrap_or(0);
+            tracing::warn!(
+                target: "superseedr::peer_shed",
+                peer_id = %peer_id,
+                dropped_commands = dropped,
+                "shedding peer: its inbox stayed full and we dropped protocol commands"
+            );
+            self.state.update(Action::PeerDisconnected {
+                peer_id,
+                force: false,
+            });
+        }
     }
 
     /// Snapshot state-owned layout once; physical tasks retain it across cancellation.
@@ -1536,10 +1571,25 @@ impl TorrentManager {
                 if let Some(peer) = self.state.peers.get(&peer_id) {
                     let command = *cmd;
                     match peer.peer_tx.try_send(command) {
-                        Ok(_) => {}
+                        Ok(_) => {
+                            self.peer_command_drops.remove(&peer_id);
+                        }
                         Err(mpsc::error::TrySendError::Full(command)) => {
                             self.peer_channel_full_drop_count =
                                 self.peer_channel_full_drop_count.saturating_add(1);
+                            // A dropped command desynchronises us from this peer:
+                            // a lost Unchoke leaves it waiting for requests we
+                            // never send, a lost Cancel leaves it sending blocks
+                            // we no longer want. Past a small budget, shed the
+                            // peer deliberately instead of continuing against a
+                            // protocol view we know is wrong.
+                            let drops = self.peer_command_drops.entry(peer_id.clone()).or_insert(0);
+                            *drops = drops.saturating_add(1);
+                            if *drops >= PEER_COMMAND_DROP_LIMIT
+                                && !self.peers_to_shed.contains(&peer_id)
+                            {
+                                self.peers_to_shed.push(peer_id.clone());
+                            }
                             if should_log_peer_channel_full_warning(
                                 self.peer_channel_full_drop_count,
                             ) {
