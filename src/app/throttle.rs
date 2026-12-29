@@ -44,6 +44,7 @@ impl WakeLagPeerThrottle {
         &mut self,
         wake_lag_frame_ratio: Option<f64>,
         wake_lag_secs: Option<f64>,
+        memory_headroom_percent: Option<f64>,
         base_peer_limit: usize,
         floor_peer_limit: usize,
         connected_peers: usize,
@@ -61,7 +62,12 @@ impl WakeLagPeerThrottle {
 
         let wake_lag_ratio = wake_lag_frame_ratio.filter(|ratio| ratio.is_finite());
         let wake_lag_secs = wake_lag_secs.filter(|secs| secs.is_finite());
-        wake_lag_ratio?;
+        let memory_headroom_percent = memory_headroom_percent.filter(|pct| pct.is_finite());
+        // Headless runs draw no frames, so wake lag is absent there. Memory
+        // pressure alone must still be able to drive admission.
+        if wake_lag_ratio.is_none() && memory_headroom_percent.is_none() {
+            return None;
+        }
 
         let mut current_peer_limit = previous_peer_limit;
         let mut action = None;
@@ -77,7 +83,12 @@ impl WakeLagPeerThrottle {
                     .is_some_and(|secs| secs < WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64())
         });
 
-        if wake_lag_bad {
+        let memory_bad =
+            memory_headroom_percent.is_some_and(|pct| pct <= PEER_THROTTLE_MEMORY_CRITICAL_PERCENT);
+        let memory_good =
+            memory_headroom_percent.is_none_or(|pct| pct >= PEER_THROTTLE_MEMORY_RECOVER_PERCENT);
+
+        if wake_lag_bad || memory_bad {
             self.good_ticks = 0;
             let pressure_peer_limit = if connected_peers == 0 {
                 current_peer_limit
@@ -86,9 +97,13 @@ impl WakeLagPeerThrottle {
             };
             current_peer_limit = pressure_peer_limit.saturating_div(2).max(floor_peer_limit);
             if current_peer_limit < previous_peer_limit {
-                action = Some("halve_wake_lag");
+                action = Some(if memory_bad {
+                    "halve_memory_pressure"
+                } else {
+                    "halve_wake_lag"
+                });
             }
-        } else if wake_lag_good {
+        } else if wake_lag_good && memory_good {
             self.good_ticks = self.good_ticks.saturating_add(1);
             if self.good_ticks >= WAKE_LAG_PEER_THROTTLE_GOOD_TICKS
                 && current_peer_limit < base_peer_limit

@@ -252,3 +252,7 @@ use crate::tui::animation::{
 #[cfg(test)]
 #[path = "native/app_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "native/oom_repro_tests.rs"]
+mod oom_repro_tests;

@@ -1526,6 +1526,7 @@ fn wake_lag_peer_throttle_does_not_reduce_below_minimum() {
         .update(
             Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
             Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
+            None,
             65,
             super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
             10,
@@ -1550,6 +1551,7 @@ fn wake_lag_peer_throttle_ignores_high_ratio_with_small_absolute_delay() {
     let change = throttle.update(
         Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
         Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64() / 2.0),
+        None,
         65,
         super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
         10,
@@ -1571,6 +1573,7 @@ fn wake_lag_peer_throttle_uses_download_floor_when_provided() {
         .update(
             Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
             Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
+            None,
             base_peer_limit,
             download_floor,
             10,

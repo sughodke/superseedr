@@ -35,6 +35,16 @@ pub(super) const WAKE_LAG_PEER_THROTTLE_ADDITIVE_STEP_PERCENT: usize = 10;
 pub(super) const WAKE_LAG_PEER_THROTTLE_RECOVERY_HEADROOM_PEERS: usize = 512;
 pub(super) const WAKE_LAG_PEER_THROTTLE_MIN_PEERS: usize = 8;
 pub(super) const WAKE_LAG_PEER_THROTTLE_DOWNLOAD_FLOOR_PERCENT: usize = 25;
+// Peer admission also yields to host memory pressure, not just UI wake lag. The
+// kernel kills on host exhaustion, so these read available/total system memory
+// rather than this process's own share.
+pub(super) const PEER_THROTTLE_MEMORY_CRITICAL_PERCENT: f64 = 10.0;
+pub(super) const PEER_THROTTLE_MEMORY_RECOVER_PERCENT: f64 = 25.0;
+// Startup ceiling: share of total RAM peer connections may budget for, and a
+// conservative per-peer cost. Each uTP stream advertises a 256 KiB receive
+// window (networking/utp.rs STREAM_BUFFER) plus per-connection state.
+pub(super) const PEER_MEMORY_BUDGET_PERCENT: u64 = 20;
+pub(super) const ESTIMATED_BYTES_PER_PEER: u64 = 320 * 1024;
 pub(super) const NORMAL_IDLE_FRAME_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const NORMAL_ANIMATION_RECENT_BLOCK_ROWS: usize = 64;
 pub(super) const NORMAL_ANIMATION_RECENT_PEER_EVENTS: usize = 120;

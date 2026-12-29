@@ -88,7 +88,7 @@ impl App {
             .await;
     }
 
-    pub(super) fn update_wake_lag_peer_throttle(&mut self) {
+    pub(super) fn update_wake_lag_peer_throttle(&mut self, memory_headroom_percent: Option<f64>) {
         let wake_lag_frame_ratio = self.app_state.ui.frame_wake_lag_ratio_ema;
         let wake_lag_secs = self.app_state.ui.frame_wake_lag_secs_ema;
         let base_peer_limit = self.app_state.limits.max_connected_peers;
@@ -97,6 +97,7 @@ impl App {
         let change = self.wake_lag_peer_throttle.update(
             wake_lag_frame_ratio,
             wake_lag_secs,
+            memory_headroom_percent,
             base_peer_limit,
             floor_peer_limit,
             connected_peers,
@@ -111,6 +112,7 @@ impl App {
                 Level::INFO,
                 wake_lag_frame_ratio = ?wake_lag_frame_ratio,
                 wake_lag_secs = ?wake_lag_secs,
+                memory_headroom_percent = ?memory_headroom_percent,
                 action = change.action,
                 previous_peer_limit = change.previous_peer_limit,
                 current_peer_limit = change.current_peer_limit,
@@ -150,7 +152,7 @@ impl App {
         NetworkHistoryTelemetry::on_second_tick(&mut self.app_state);
         self.tuning_controller.on_second_tick();
         self.app_state.tuning_countdown = self.tuning_controller.countdown_secs();
-        self.update_wake_lag_peer_throttle();
+        self.update_wake_lag_peer_throttle(host_memory_headroom_percent(sys));
         if was_seeding != self.app_state.is_seeding {
             self.reset_tuning_for_objective_change();
         }
@@ -294,6 +296,15 @@ impl App {
     }
 }
 
+/// Share of host memory still available, as a percentage. The kernel kills on
+/// host exhaustion, so peer admission yields to this rather than to this
+/// process's own share. None when the platform reports no total.
+pub(super) fn host_memory_headroom_percent(sys: &mut System) -> Option<f64> {
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    (total > 0).then(|| sys.available_memory() as f64 / total as f64 * 100.0)
+}
+
 pub(super) fn sample_system_telemetry(
     sys: &mut System,
     previous: SystemTelemetrySnapshot,
@@ -339,6 +350,19 @@ fn process_physical_footprint() -> Option<u64> {
 #[cfg(not(target_os = "macos"))]
 fn process_physical_footprint() -> Option<u64> {
     None
+}
+
+/// Peers a host's RAM can plausibly back, from a share of total memory divided
+/// by a conservative per-connection cost.
+pub(super) fn memory_derived_peer_limit() -> usize {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let total = sys.total_memory();
+    if total == 0 {
+        return usize::MAX;
+    }
+    let budget = total / 100 * PEER_MEMORY_BUDGET_PERCENT;
+    ((budget / ESTIMATED_BYTES_PER_PEER) as usize).max(10)
 }
 
 pub(super) fn calculate_adaptive_limits(
@@ -391,9 +415,31 @@ pub(super) fn calculate_adaptive_limits(
     const DISK_READ_PROPORTION: f64 = 0.15;
     const DISK_WRITE_PROPORTION: f64 = 0.15;
 
+    // The file-handle budget says how many sockets we may open; it says nothing
+    // about whether their buffers fit in RAM. Bound peers by both, and by what
+    // the operator actually asked for, so a small host does not climb into an
+    // OOM kill on defaults.
+    let fd_peer_limit = (safe_budget * PEER_PROPORTION).max(10.0) as usize;
+    let memory_peer_limit = memory_derived_peer_limit();
+    let configured_peer_limit = client_configs.max_connected_peers.max(10);
+    let max_connected_peers = fd_peer_limit
+        .min(memory_peer_limit)
+        .min(configured_peer_limit);
+
+    if max_connected_peers < fd_peer_limit {
+        tracing_event!(
+            Level::DEBUG,
+            "Peer ceiling {} is below the file-handle budget {} (memory {}, configured {})",
+            max_connected_peers,
+            fd_peer_limit,
+            memory_peer_limit,
+            configured_peer_limit
+        );
+    }
+
     let limits = CalculatedLimits {
         reserve_permits: 0,
-        max_connected_peers: (safe_budget * PEER_PROPORTION).max(10.0) as usize,
+        max_connected_peers,
         disk_read_permits: (safe_budget * DISK_READ_PROPORTION).max(4.0) as usize,
         disk_write_permits: (safe_budget * DISK_WRITE_PROPORTION).max(4.0) as usize,
     };
