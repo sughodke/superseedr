@@ -27,7 +27,14 @@ pub(super) const DUAL_STACK_EPHEMERAL_BIND_ATTEMPTS: usize = 16;
 pub(super) const UI_FPS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const UI_RESPONSIVENESS_EMA_ALPHA: f64 = 0.35;
 pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_RATIO: f64 = 0.25;
-pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY: Duration = Duration::from_millis(20);
+// Absolute event-loop stall that justifies shedding peers. This is deliberately
+// frame-rate independent: the ratio below divides by the user's configured frame
+// interval, so at 1 fps a ratio of 0.25 is only 250ms and at 60 fps it is 4ms.
+// A 20ms bar let routine scheduling jitter cost three quarters of the swarm.
+pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY: Duration = Duration::from_millis(1000);
+/// Consecutive bad samples required before cutting. One late frame is a hiccup;
+/// peers should not be shed until the loop is persistently behind.
+pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_TICKS: u8 = 2;
 pub(super) const WAKE_LAG_PEER_THROTTLE_GOOD_RATIO: f64 = 0.12;
 pub(super) const WAKE_LAG_PEER_THROTTLE_GOOD_TICKS: u8 = 3;
 pub(super) const WAKE_LAG_PEER_THROTTLE_ADDITIVE_STEP_PEERS: usize = 256;
@@ -40,11 +47,11 @@ pub(super) const WAKE_LAG_PEER_THROTTLE_DOWNLOAD_FLOOR_PERCENT: usize = 25;
 // rather than this process's own share.
 pub(super) const PEER_THROTTLE_MEMORY_CRITICAL_PERCENT: f64 = 10.0;
 pub(super) const PEER_THROTTLE_MEMORY_RECOVER_PERCENT: f64 = 25.0;
-/// Ticks to wait after a memory-driven cut before cutting again. Shedding peers
-/// frees memory with a lag, so halving once per second races its own effect and
-/// collapses the peer set to the floor. Wake lag needs no such wait: it responds
-/// to the very next frame.
-pub(super) const PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS: u8 = 5;
+/// Ticks to wait after any cut before cutting again. Shedding peers takes effect
+/// with a lag, so cutting on each tick races the previous cut's result. It also
+/// stops one stale sample from driving two cuts: stock halved twice 3ms apart on
+/// a single wake-lag reading, taking 563 peers to the floor in one step pair.
+pub(super) const PEER_THROTTLE_CUT_COOLDOWN_TICKS: u8 = 5;
 /// Memory cuts step down by a quarter rather than halving. Overshooting costs
 /// throughput that takes minutes of additive recovery to win back.
 pub(super) const PEER_THROTTLE_MEMORY_CUT_NUMERATOR: usize = 3;

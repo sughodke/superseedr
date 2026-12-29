@@ -61,7 +61,7 @@ fn memory_cut_waits_for_its_effect_before_cutting_again() {
     assert_eq!(first.current_peer_limit, 300);
 
     // Still critical, but the previous cut has not had time to land.
-    for tick in 0..(super::PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS - 1) {
+    for tick in 0..(super::PEER_THROTTLE_CUT_COOLDOWN_TICKS - 1) {
         let change = throttle.update(
             None,
             None,
@@ -165,7 +165,7 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
     // Headroom returns: recovery resumes.
     let mut recovered = None;
     for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_GOOD_TICKS as usize
-        + super::PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS as usize
+        + super::PEER_THROTTLE_CUT_COOLDOWN_TICKS as usize
         + 4)
     {
         recovered = throttle
@@ -198,6 +198,70 @@ fn absent_memory_reading_does_not_throttle() {
 
     assert_eq!(change, None);
     assert_eq!(throttle.effective_peer_limit(400, 8), 400);
+}
+
+/// At 1 fps the wake-lag ratio divides by a one second frame budget, so the
+/// 0.25 ratio threshold is a quarter second of lag. Stock paired that with a
+/// 20ms absolute floor, which routine scheduling jitter clears, and shed three
+/// quarters of the swarm for it. A quarter second stall must not cut.
+#[test]
+fn quarter_second_lag_at_one_fps_does_not_shed_peers() {
+    let mut throttle = WakeLagPeerThrottle::default();
+    let base = 563;
+    let floor = 140;
+
+    // Sustained, not a one-off: still must not cut.
+    for _ in 0..10 {
+        let change = throttle.update(Some(0.25), Some(0.25), None, base, floor, 400);
+        assert!(
+            change.is_none(),
+            "cut on a quarter second of lag: {change:?}"
+        );
+    }
+    assert_eq!(throttle.effective_peer_limit(base, floor), base);
+}
+
+/// One late frame is a hiccup. Observed in the field: an isolated spike took
+/// 563 peers to the 140 floor, then nine seconds of additive recovery, on repeat.
+#[test]
+fn a_single_lag_spike_does_not_shed_the_swarm() {
+    let mut throttle = WakeLagPeerThrottle::default();
+    let base = 563;
+    let floor = 140;
+
+    let change = throttle.update(Some(2.9), Some(2.9), None, base, floor, 449);
+
+    assert!(change.is_none(), "one spike cut the swarm: {change:?}");
+    assert_eq!(throttle.effective_peer_limit(base, floor), base);
+
+    // Persistently behind, though, is worth acting on.
+    let change = throttle
+        .update(Some(2.9), Some(2.9), None, base, floor, 449)
+        .expect("a sustained stall should cut");
+    assert!(change.current_peer_limit < base);
+}
+
+/// Stock halved twice 3ms apart off one wake-lag reading: 563 -> 179 -> 140.
+#[test]
+fn one_stale_sample_cannot_drive_two_cuts() {
+    let mut throttle = WakeLagPeerThrottle::default();
+    let base = 563;
+    let floor = 140;
+
+    throttle.update(Some(2.9), Some(2.9), None, base, floor, 449);
+    let first = throttle
+        .update(Some(2.9), Some(2.9), None, base, floor, 449)
+        .expect("sustained stall cuts once");
+    let after_first = first.current_peer_limit;
+
+    // Same reading again, immediately.
+    let second = throttle.update(Some(2.9), Some(2.9), None, base, floor, 449);
+
+    assert!(
+        second.is_none(),
+        "second cut from the same stall: {second:?}"
+    );
+    assert_eq!(throttle.effective_peer_limit(base, floor), after_first);
 }
 
 /// The configured ceiling has to mean something. This failed on every host

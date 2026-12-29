@@ -1522,6 +1522,18 @@ fn ui_responsiveness_metrics_measure_wake_lag_and_draw_cost() {
 fn wake_lag_peer_throttle_does_not_reduce_below_minimum() {
     let mut throttle = WakeLagPeerThrottle::default();
 
+    // A cut now needs the loop persistently behind, so prime the sustained count.
+    for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_BAD_TICKS - 1) {
+        throttle.update(
+            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
+            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
+            None,
+            65,
+            super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
+            10,
+        );
+    }
+
     let change = throttle
         .update(
             Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
@@ -1568,6 +1580,17 @@ fn wake_lag_peer_throttle_uses_download_floor_when_provided() {
     let download_floor = base_peer_limit
         .saturating_mul(super::WAKE_LAG_PEER_THROTTLE_DOWNLOAD_FLOOR_PERCENT)
         .saturating_div(100);
+
+    for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_BAD_TICKS - 1) {
+        throttle.update(
+            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
+            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
+            None,
+            base_peer_limit,
+            download_floor,
+            10,
+        );
+    }
 
     let change = throttle
         .update(

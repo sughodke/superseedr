@@ -9,8 +9,10 @@ use super::*;
 pub(super) struct WakeLagPeerThrottle {
     pub(super) effective_peer_limit: Option<usize>,
     pub(super) good_ticks: u8,
-    /// Ticks remaining before another memory-driven cut is allowed.
-    pub(super) memory_cut_cooldown: u8,
+    /// Consecutive samples seen with the event loop persistently behind.
+    pub(super) bad_ticks: u8,
+    /// Ticks remaining before another cut of any kind is allowed.
+    pub(super) cut_cooldown: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,11 +76,19 @@ impl WakeLagPeerThrottle {
         let mut current_peer_limit = previous_peer_limit;
         let mut action = None;
 
-        let wake_lag_bad = wake_lag_ratio.is_some_and(|ratio| {
+        // One late frame is a hiccup. Require the loop to be persistently behind
+        // before paying for it in peers.
+        let wake_lag_bad_sample = wake_lag_ratio.is_some_and(|ratio| {
             ratio >= WAKE_LAG_PEER_THROTTLE_BAD_RATIO
                 && wake_lag_secs
                     .is_some_and(|secs| secs >= WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64())
         });
+        self.bad_ticks = if wake_lag_bad_sample {
+            self.bad_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        let wake_lag_bad = self.bad_ticks >= WAKE_LAG_PEER_THROTTLE_BAD_TICKS;
         let wake_lag_good = wake_lag_ratio.is_none_or(|ratio| {
             ratio < WAKE_LAG_PEER_THROTTLE_GOOD_RATIO
                 || wake_lag_secs
@@ -90,10 +100,12 @@ impl WakeLagPeerThrottle {
         let memory_good =
             memory_headroom_percent.is_none_or(|pct| pct >= PEER_THROTTLE_MEMORY_RECOVER_PERCENT);
 
-        // A cut frees memory only once peers actually go away. Acting again before
+        // A cut takes effect only once peers actually go away. Acting again before
         // then measures the old state and cuts twice for one problem.
-        let memory_bad = memory_pressure && self.memory_cut_cooldown == 0;
-        self.memory_cut_cooldown = self.memory_cut_cooldown.saturating_sub(1);
+        let cooling = self.cut_cooldown > 0;
+        self.cut_cooldown = self.cut_cooldown.saturating_sub(1);
+        let memory_bad = memory_pressure && !cooling;
+        let wake_lag_bad = wake_lag_bad && !cooling;
 
         if wake_lag_bad || memory_bad {
             self.good_ticks = 0;
@@ -112,16 +124,15 @@ impl WakeLagPeerThrottle {
                 pressure_peer_limit.saturating_div(2).max(floor_peer_limit)
             };
             if current_peer_limit < previous_peer_limit {
-                if memory_bad {
-                    self.memory_cut_cooldown = PEER_THROTTLE_MEMORY_CUT_COOLDOWN_TICKS;
-                }
+                self.cut_cooldown = PEER_THROTTLE_CUT_COOLDOWN_TICKS;
+                self.bad_ticks = 0;
                 action = Some(if memory_bad && !wake_lag_bad {
                     "reduce_memory_pressure"
                 } else {
                     "halve_wake_lag"
                 });
             }
-        } else if wake_lag_good && memory_good && self.memory_cut_cooldown == 0 {
+        } else if wake_lag_good && memory_good && !cooling {
             self.good_ticks = self.good_ticks.saturating_add(1);
             if self.good_ticks >= WAKE_LAG_PEER_THROTTLE_GOOD_TICKS
                 && current_peer_limit < base_peer_limit
