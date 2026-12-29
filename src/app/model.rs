@@ -67,6 +67,11 @@ pub struct AppState {
 
     pub cpu_usage: f32,
     pub ram_usage_percent: f32,
+    /// How far behind schedule a fixed-cadence probe timer is firing, in seconds.
+    /// This measures async-runtime saturation directly. Unlike frame wake lag it
+    /// does not depend on the configured frame rate, is unaffected by how long a
+    /// draw takes, and is present in headless runs.
+    pub loop_lag_secs_ema: Option<f64>,
     pub avg_disk_read_bps: u64,
     pub avg_disk_write_bps: u64,
     pub avg_disk_write_completed_bps: u64,

@@ -46,8 +46,7 @@ impl WakeLagPeerThrottle {
 
     pub(super) fn update(
         &mut self,
-        wake_lag_frame_ratio: Option<f64>,
-        wake_lag_secs: Option<f64>,
+        loop_lag_secs: Option<f64>,
         memory_headroom_percent: Option<f64>,
         base_peer_limit: usize,
         floor_peer_limit: usize,
@@ -64,36 +63,27 @@ impl WakeLagPeerThrottle {
         self.effective_peer_limit =
             (previous_peer_limit < base_peer_limit).then_some(previous_peer_limit);
 
-        let wake_lag_ratio = wake_lag_frame_ratio.filter(|ratio| ratio.is_finite());
-        let wake_lag_secs = wake_lag_secs.filter(|secs| secs.is_finite());
+        let loop_lag_secs = loop_lag_secs.filter(|secs| secs.is_finite());
         let memory_headroom_percent = memory_headroom_percent.filter(|pct| pct.is_finite());
-        // Headless runs draw no frames, so wake lag is absent there. Memory
-        // pressure alone must still be able to drive admission.
-        if wake_lag_ratio.is_none() && memory_headroom_percent.is_none() {
+        if loop_lag_secs.is_none() && memory_headroom_percent.is_none() {
             return None;
         }
 
         let mut current_peer_limit = previous_peer_limit;
         let mut action = None;
 
-        // One late frame is a hiccup. Require the loop to be persistently behind
-        // before paying for it in peers.
-        let wake_lag_bad_sample = wake_lag_ratio.is_some_and(|ratio| {
-            ratio >= WAKE_LAG_PEER_THROTTLE_BAD_RATIO
-                && wake_lag_secs
-                    .is_some_and(|secs| secs >= WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64())
-        });
-        self.bad_ticks = if wake_lag_bad_sample {
+        // One slow tick is a hiccup. Require the runtime to be persistently
+        // behind before paying for it in peers.
+        let lag_bad_sample = loop_lag_secs
+            .is_some_and(|secs| secs >= WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64());
+        self.bad_ticks = if lag_bad_sample {
             self.bad_ticks.saturating_add(1)
         } else {
             0
         };
         let wake_lag_bad = self.bad_ticks >= WAKE_LAG_PEER_THROTTLE_BAD_TICKS;
-        let wake_lag_good = wake_lag_ratio.is_none_or(|ratio| {
-            ratio < WAKE_LAG_PEER_THROTTLE_GOOD_RATIO
-                || wake_lag_secs
-                    .is_some_and(|secs| secs < WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64())
-        });
+        let wake_lag_good =
+            loop_lag_secs.is_none_or(|secs| secs <= PEER_THROTTLE_GOOD_LAG.as_secs_f64());
 
         let memory_pressure =
             memory_headroom_percent.is_some_and(|pct| pct <= PEER_THROTTLE_MEMORY_CRITICAL_PERCENT);

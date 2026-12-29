@@ -26,16 +26,18 @@ pub(super) const PORT_FAMILY_HIGHLIGHT_DURATION: Duration = Duration::from_milli
 pub(super) const DUAL_STACK_EPHEMERAL_BIND_ATTEMPTS: usize = 16;
 pub(super) const UI_FPS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const UI_RESPONSIVENESS_EMA_ALPHA: f64 = 0.35;
-pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_RATIO: f64 = 0.25;
-// Absolute event-loop stall that justifies shedding peers. This is deliberately
-// frame-rate independent: the ratio below divides by the user's configured frame
-// interval, so at 1 fps a ratio of 0.25 is only 250ms and at 60 fps it is 4ms.
-// A 20ms bar let routine scheduling jitter cost three quarters of the swarm.
+/// Cadence of the event-loop saturation probe.
+pub(super) const LOOP_LAG_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+/// Smoothing for the probe, matching the UI responsiveness EMAs.
+pub(super) const LOOP_LAG_EMA_ALPHA: f64 = 0.35;
+/// Loop lag that justifies shedding peers. Measured against a fixed probe
+/// cadence, so it means the same thing at any frame rate and in headless runs.
 pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY: Duration = Duration::from_millis(1000);
+/// Loop lag at or below which the runtime counts as healthy again.
+pub(super) const PEER_THROTTLE_GOOD_LAG: Duration = Duration::from_millis(250);
 /// Consecutive bad samples required before cutting. One late frame is a hiccup;
 /// peers should not be shed until the loop is persistently behind.
 pub(super) const WAKE_LAG_PEER_THROTTLE_BAD_TICKS: u8 = 2;
-pub(super) const WAKE_LAG_PEER_THROTTLE_GOOD_RATIO: f64 = 0.12;
 pub(super) const WAKE_LAG_PEER_THROTTLE_GOOD_TICKS: u8 = 3;
 pub(super) const WAKE_LAG_PEER_THROTTLE_ADDITIVE_STEP_PEERS: usize = 256;
 pub(super) const WAKE_LAG_PEER_THROTTLE_ADDITIVE_STEP_PERCENT: usize = 10;

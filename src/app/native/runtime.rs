@@ -79,6 +79,12 @@ impl App {
         let mut shared_role_retry_interval =
             time::interval(Duration::from_secs(SHARED_ROLE_RETRY_INTERVAL_SECS));
         let mut integrity_scheduler_interval = time::interval(INTEGRITY_SCHEDULER_TICK_INTERVAL);
+        // Event-loop saturation probe. Delay behaviour means each tick is scheduled
+        // relative to the previous one completing, so lateness is exactly the time
+        // the loop was unavailable. Nothing to do with drawing.
+        let mut loop_probe_interval = time::interval(LOOP_LAG_PROBE_INTERVAL);
+        loop_probe_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last_loop_probe_at = Instant::now();
         self.reschedule_tuning_deadline();
         network_history_persist_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         shared_recovery_backup_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -301,6 +307,20 @@ impl App {
                 }
                 _ = integrity_scheduler_interval.tick() => {
                     self.advance_integrity_scheduler(INTEGRITY_SCHEDULER_TICK_INTERVAL);
+                }
+                _ = loop_probe_interval.tick() => {
+                    let now = Instant::now();
+                    let overrun = now
+                        .saturating_duration_since(last_loop_probe_at)
+                        .saturating_sub(LOOP_LAG_PROBE_INTERVAL);
+                    last_loop_probe_at = now;
+                    self.app_state.loop_lag_secs_ema = Some(match self.app_state.loop_lag_secs_ema {
+                        Some(previous) => {
+                            overrun.as_secs_f64() * LOOP_LAG_EMA_ALPHA
+                                + previous * (1.0 - LOOP_LAG_EMA_ALPHA)
+                        }
+                        None => overrun.as_secs_f64(),
+                    });
                 }
                 _ = time::sleep_until(next_draw_time.into()) => {
                     let scheduled_frame_time = next_draw_time;

@@ -24,7 +24,6 @@ fn memory_pressure_reduces_peer_limit_without_a_wake_lag_sample() {
     let change = throttle
         .update(
             None,
-            None,
             Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
             400,
             super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
@@ -51,7 +50,6 @@ fn memory_cut_waits_for_its_effect_before_cutting_again() {
     let first = throttle
         .update(
             None,
-            None,
             Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
             base,
             floor,
@@ -63,7 +61,6 @@ fn memory_cut_waits_for_its_effect_before_cutting_again() {
     // Still critical, but the previous cut has not had time to land.
     for tick in 0..(super::PEER_THROTTLE_CUT_COOLDOWN_TICKS - 1) {
         let change = throttle.update(
-            None,
             None,
             Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
             base,
@@ -90,7 +87,6 @@ fn sustained_memory_pressure_reduces_peer_limit_to_the_floor() {
     for _ in 0..200 {
         throttle.update(
             None,
-            None,
             Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
             base_peer_limit,
             floor,
@@ -108,7 +104,6 @@ fn healthy_memory_headroom_leaves_the_peer_limit_alone() {
     let mut throttle = WakeLagPeerThrottle::default();
 
     let change = throttle.update(
-        Some(0.0),
         Some(0.0),
         Some(super::PEER_THROTTLE_MEMORY_RECOVER_PERCENT),
         400,
@@ -135,7 +130,6 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
     throttle
         .update(
             None,
-            None,
             Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
             base_peer_limit,
             floor,
@@ -148,7 +142,6 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
     // Calm UI, memory still critical: must not climb back.
     for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_GOOD_TICKS as usize + 12) {
         throttle.update(
-            Some(0.0),
             Some(0.0),
             Some(super::PEER_THROTTLE_MEMORY_CRITICAL_PERCENT),
             base_peer_limit,
@@ -170,7 +163,6 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
     {
         recovered = throttle
             .update(
-                Some(0.0),
                 Some(0.0),
                 Some(super::PEER_THROTTLE_MEMORY_RECOVER_PERCENT),
                 base_peer_limit,
@@ -194,25 +186,26 @@ fn peer_limit_recovers_only_after_memory_headroom_returns() {
 fn absent_memory_reading_does_not_throttle() {
     let mut throttle = WakeLagPeerThrottle::default();
 
-    let change = throttle.update(None, None, Some(f64::NAN), 400, 8, 400);
+    let change = throttle.update(None, Some(f64::NAN), 400, 8, 400);
 
     assert_eq!(change, None);
     assert_eq!(throttle.effective_peer_limit(400, 8), 400);
 }
 
-/// At 1 fps the wake-lag ratio divides by a one second frame budget, so the
-/// 0.25 ratio threshold is a quarter second of lag. Stock paired that with a
-/// 20ms absolute floor, which routine scheduling jitter clears, and shed three
-/// quarters of the swarm for it. A quarter second stall must not cut.
+/// The signal is now absolute loop lag from a fixed-cadence probe, so a quarter
+/// second means a quarter second at any frame rate and in headless runs. Stock
+/// compared lag against the configured frame interval, which at 1 fps made the
+/// 0.25 ratio threshold a quarter second, paired with a 20ms absolute floor that
+/// routine jitter clears -- and shed three quarters of the swarm for it.
 #[test]
-fn quarter_second_lag_at_one_fps_does_not_shed_peers() {
+fn quarter_second_of_loop_lag_does_not_shed_peers() {
     let mut throttle = WakeLagPeerThrottle::default();
     let base = 563;
     let floor = 140;
 
     // Sustained, not a one-off: still must not cut.
     for _ in 0..10 {
-        let change = throttle.update(Some(0.25), Some(0.25), None, base, floor, 400);
+        let change = throttle.update(Some(0.25), None, base, floor, 400);
         assert!(
             change.is_none(),
             "cut on a quarter second of lag: {change:?}"
@@ -229,14 +222,14 @@ fn a_single_lag_spike_does_not_shed_the_swarm() {
     let base = 563;
     let floor = 140;
 
-    let change = throttle.update(Some(2.9), Some(2.9), None, base, floor, 449);
+    let change = throttle.update(Some(2.9), None, base, floor, 449);
 
     assert!(change.is_none(), "one spike cut the swarm: {change:?}");
     assert_eq!(throttle.effective_peer_limit(base, floor), base);
 
     // Persistently behind, though, is worth acting on.
     let change = throttle
-        .update(Some(2.9), Some(2.9), None, base, floor, 449)
+        .update(Some(2.9), None, base, floor, 449)
         .expect("a sustained stall should cut");
     assert!(change.current_peer_limit < base);
 }
@@ -248,14 +241,14 @@ fn one_stale_sample_cannot_drive_two_cuts() {
     let base = 563;
     let floor = 140;
 
-    throttle.update(Some(2.9), Some(2.9), None, base, floor, 449);
+    throttle.update(Some(2.9), None, base, floor, 449);
     let first = throttle
-        .update(Some(2.9), Some(2.9), None, base, floor, 449)
+        .update(Some(2.9), None, base, floor, 449)
         .expect("sustained stall cuts once");
     let after_first = first.current_peer_limit;
 
     // Same reading again, immediately.
-    let second = throttle.update(Some(2.9), Some(2.9), None, base, floor, 449);
+    let second = throttle.update(Some(2.9), None, base, floor, 449);
 
     assert!(
         second.is_none(),

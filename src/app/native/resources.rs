@@ -89,14 +89,16 @@ impl App {
     }
 
     pub(super) fn update_wake_lag_peer_throttle(&mut self, memory_headroom_percent: Option<f64>) {
-        let wake_lag_frame_ratio = self.app_state.ui.frame_wake_lag_ratio_ema;
-        let wake_lag_secs = self.app_state.ui.frame_wake_lag_secs_ema;
+        // Peer admission follows runtime saturation, not the draw scheduler. Frame
+        // wake lag conflated the two: a slow render makes the next wake late, and
+        // shedding peers shrinks the peer table, so the old signal rewarded
+        // dropping connections for being hard to draw.
+        let loop_lag_secs = self.app_state.loop_lag_secs_ema;
         let base_peer_limit = self.app_state.limits.max_connected_peers;
         let floor_peer_limit = self.wake_lag_peer_throttle_floor(base_peer_limit);
         let connected_peers = self.total_successfully_connected_peers();
         let change = self.wake_lag_peer_throttle.update(
-            wake_lag_frame_ratio,
-            wake_lag_secs,
+            loop_lag_secs,
             memory_headroom_percent,
             base_peer_limit,
             floor_peer_limit,
@@ -110,8 +112,7 @@ impl App {
             tracing_event!(
                 target: "superseedr::wake_lag_peer_throttle",
                 Level::INFO,
-                wake_lag_frame_ratio = ?wake_lag_frame_ratio,
-                wake_lag_secs = ?wake_lag_secs,
+                loop_lag_secs = ?loop_lag_secs,
                 memory_headroom_percent = ?memory_headroom_percent,
                 action = change.action,
                 previous_peer_limit = change.previous_peer_limit,

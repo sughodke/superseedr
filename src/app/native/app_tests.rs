@@ -1521,12 +1521,12 @@ fn ui_responsiveness_metrics_measure_wake_lag_and_draw_cost() {
 #[test]
 fn wake_lag_peer_throttle_does_not_reduce_below_minimum() {
     let mut throttle = WakeLagPeerThrottle::default();
+    let lag = super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64();
 
-    // A cut now needs the loop persistently behind, so prime the sustained count.
+    // A cut needs the runtime persistently behind, so prime the sustained count.
     for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_BAD_TICKS - 1) {
         throttle.update(
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
+            Some(lag),
             None,
             65,
             super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
@@ -1536,14 +1536,13 @@ fn wake_lag_peer_throttle_does_not_reduce_below_minimum() {
 
     let change = throttle
         .update(
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
+            Some(lag),
             None,
             65,
             super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
             10,
         )
-        .expect("throttle should reduce under bad wake lag");
+        .expect("throttle should reduce under sustained loop lag");
 
     assert_eq!(change.previous_peer_limit, 65);
     assert_eq!(
@@ -1557,19 +1556,20 @@ fn wake_lag_peer_throttle_does_not_reduce_below_minimum() {
 }
 
 #[test]
-fn wake_lag_peer_throttle_ignores_high_ratio_with_small_absolute_delay() {
+fn wake_lag_peer_throttle_ignores_lag_below_the_absolute_bar() {
     let mut throttle = WakeLagPeerThrottle::default();
+    let lag = super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64() / 2.0;
 
-    let change = throttle.update(
-        Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
-        Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64() / 2.0),
-        None,
-        65,
-        super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
-        10,
-    );
-
-    assert_eq!(change, None);
+    for _ in 0..10 {
+        let change = throttle.update(
+            Some(lag),
+            None,
+            65,
+            super::WAKE_LAG_PEER_THROTTLE_MIN_PEERS,
+            10,
+        );
+        assert_eq!(change, None);
+    }
     assert_eq!(throttle.effective_peer_limit(65, 8), 65);
 }
 
@@ -1577,31 +1577,18 @@ fn wake_lag_peer_throttle_ignores_high_ratio_with_small_absolute_delay() {
 fn wake_lag_peer_throttle_uses_download_floor_when_provided() {
     let mut throttle = WakeLagPeerThrottle::default();
     let base_peer_limit: usize = 100;
+    let lag = super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64();
     let download_floor = base_peer_limit
         .saturating_mul(super::WAKE_LAG_PEER_THROTTLE_DOWNLOAD_FLOOR_PERCENT)
         .saturating_div(100);
 
     for _ in 0..(super::WAKE_LAG_PEER_THROTTLE_BAD_TICKS - 1) {
-        throttle.update(
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
-            None,
-            base_peer_limit,
-            download_floor,
-            10,
-        );
+        throttle.update(Some(lag), None, base_peer_limit, download_floor, 10);
     }
 
     let change = throttle
-        .update(
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_RATIO),
-            Some(super::WAKE_LAG_PEER_THROTTLE_BAD_MIN_DELAY.as_secs_f64()),
-            None,
-            base_peer_limit,
-            download_floor,
-            10,
-        )
-        .expect("throttle should reduce under bad wake lag");
+        .update(Some(lag), None, base_peer_limit, download_floor, 10)
+        .expect("throttle should reduce under sustained loop lag");
 
     assert_eq!(change.previous_peer_limit, base_peer_limit);
     assert_eq!(change.current_peer_limit, download_floor);
